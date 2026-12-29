@@ -35,7 +35,10 @@ button:disabled{opacity:.6;cursor:default}
 #sair:hover{background:#A12828}
 #aviso{background:#F0B232;color:#1E1F22;padding:7px 12px;font-weight:600}
 #area{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
-canvas{max-width:100%;max-height:100%;touch-action:none;background:#000;cursor:default}
+canvas,video{max-width:100%;max-height:100%;touch-action:none;background:#000;cursor:default}
+/* O vídeo já traz a seta do PC da escola; aqui fica só um ponto, para não aparecerem duas. */
+video{cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='9'%3E%3Ccircle cx='4.5' cy='4.5' r='3' fill='white' stroke='black'/%3E%3C/svg%3E") 4 4,crosshair}
+#modo{color:#A3A6AE;font-size:13px}
 #espera{position:absolute;color:#A3A6AE}
 #txt{position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:.01;resize:none;font-size:16px}
 </style>
@@ -54,9 +57,9 @@ canvas{max-width:100%;max-height:100%;touch-action:none;background:#000;cursor:d
   </form>
 </main>
 <main id="tela" hidden>
-  <div id="barra"><span id="quem"></span><button id="tec" type="button">Teclado</button><button id="cheia" type="button">Tela cheia</button><button id="sair" type="button">Sair</button></div>
+  <div id="barra"><span id="quem"></span><span id="modo" role="status"></span><button id="som" type="button" hidden>Desligar som</button><button id="tec" type="button">Teclado</button><button id="cheia" type="button">Tela cheia</button><button id="sair" type="button">Sair</button></div>
   <div id="aviso" role="status" hidden></div>
-  <div id="area"><canvas id="c" width="16" height="9"></canvas><span id="espera">Carregando a tela...</span><textarea id="txt" aria-label="Teclado do computador da escola" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea></div>
+  <div id="area"><canvas id="c" width="16" height="9"></canvas><video id="v" muted playsinline disablepictureinpicture hidden></video><audio id="a" hidden></audio><span id="espera">Carregando a tela...</span><textarea id="txt" aria-label="Teclado do computador da escola" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea></div>
 </main>
 <script>
 'use strict';
@@ -125,7 +128,7 @@ async function entra(u, p) {
   if (!g || g.ate <= Date.now()) throw new Falha('O professor ainda não liberou o seu acesso remoto, ou o horário já terminou.');
   const m = crypto.getRandomValues(new Uint8Array(32)), c = await cofre(m), i = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
   const rsa = await crypto.subtle.importKey('jwk', { kty: 'RSA', n: g.n, e: 'AQAB', alg: 'RSA-OAEP', ext: true }, { name: 'RSA-OAEP', hash: 'SHA-1' }, false, ['encrypt']);
-  const s = S = { i, c, g, base: 'remotosala/' + g.t, n: -1, q: 0, fila: Promise.resolve(), ev: [], indo: false, dentro: false, teclas: new Set(), shift: false };
+  const s = S = { i, c, g, base: 'remotosala/' + g.t, n: -1, q: 0, fila: Promise.resolve(), ev: [], indo: false, dentro: false, teclas: new Set(), shift: false, v: 0, falhas: 0, volta: [], pend: [], direto: false };
   s.es = new EventSource(url(s.base + '/p'));
   const resp = new Promise((ok, no) => { s.resp = r => r.ok ? ok() : no(new Falha(r.erro || 'O computador recusou a entrada.')); s.prazo = setTimeout(() => no(new Falha('O computador da escola não respondeu. Ele pode estar desligado ou sem internet.')), 30000); });
   s.es.addEventListener('put', e => { const d = JSON.parse(e.data), q = d.path.split('/').filter(Boolean); if (!d.data) return; if (!q.length) for (const n in d.data) chega(s, n, d.data[n]); else if (q.length === 1) chega(s, q[0], d.data); });
@@ -137,6 +140,7 @@ async function entra(u, p) {
   } finally { clearTimeout(s.prazo); }
   s.dentro = true; $('quem').textContent = g.pc + (g.sala ? ', ' + g.sala : '') + '  •  até ' + hora(g.ate);
   $('entrar').hidden = true; $('tela').hidden = false; $('espera').hidden = s.n >= 0; $('aviso').hidden = true; foco();
+  modo(s); direto(s);
   s.vivo = setInterval(() => poe(s.base + '/a/ok', { i, n: s.n }).catch(x => { if (x.negado) fim(s, x.message); }), 15000);
 }
 
@@ -144,21 +148,67 @@ function chega(s, n, d) {
   if (!d || d.i !== s.i || S !== s) return;
   s.fila = s.fila.then(async () => {
     if (n === 'resp') { const r = JSON.parse(td.decode(await s.c.abre('resp|' + s.i, d.c))); if (r.fim) fim(s, r.fim); else s.resp(r); return; }
-    if (d.n <= s.n) return; const b = await s.c.abre('q|' + s.i + '|' + d.n, d.c), t = new DataView(b.buffer, b.byteOffset).getInt32(0, true), h = JSON.parse(td.decode(b.subarray(4, 4 + t)));
+    if (n === 'rtc') { if (d.v === s.v) await oferta(s, d.v, JSON.parse(td.decode(await s.c.abre('rtc|' + s.i + '|' + d.v, d.c)))); return; }
+    if (n[0] !== 'q' || d.n <= s.n) return; const b = await s.c.abre('q|' + s.i + '|' + d.n, d.c), t = new DataView(b.buffer, b.byteOffset).getInt32(0, true), h = JSON.parse(td.decode(b.subarray(4, 4 + t)));
     if (d.n !== s.n + 1 && !h.k) manda({ k: 'tudo' }); s.n = d.n;
     const c = $('c'), x = c.getContext('2d'); if (h.w && (c.width !== h.w || c.height !== h.h)) { c.width = h.w; c.height = h.h; }
     let o = 4 + t; const l = h.t.map(r => { const j = b.subarray(o, o += r[4]); return createImageBitmap(new Blob([j], { type: 'image/jpeg' })); });
     (await Promise.all(l)).forEach((im, i) => { x.drawImage(im, h.t[i][0], h.t[i][1]); im.close(); });
-    if (h.w) $('espera').hidden = true; $('aviso').hidden = !h.m; $('aviso').textContent = h.m || '';
+    if (h.w) $('espera').hidden = true; if (!s.direto) avisa(h.m);
     poe(s.base + '/a/ok', { i: s.i, n: s.n }).catch(e => { if (e.negado) fim(s, e.message); });
   }).catch(e => console.error(e));
 }
 
 function fim(s, t) {
   if (S !== s) return; if (!s.dentro) { s.resp({ erro: t }); return; }
-  S = null; s.es.close(); clearInterval(s.vivo); conta = null; if (document.fullscreenElement) document.exitFullscreen();
+  S = null; s.es.close(); clearInterval(s.vivo); clearTimeout(s.outra); solta1(s); $('v').hidden = $('som').hidden = true; $('c').hidden = false; conta = null; if (document.fullscreenElement) document.exitFullscreen();
   const c = $('c'); c.width = 16; c.height = 9; $('tela').hidden = true; $('entrar').hidden = false; $('espera').hidden = false; $('erro').textContent = t; $('u').focus();
 }
+
+const avisa = m => { $('aviso').hidden = !m; $('aviso').textContent = m || ''; };
+
+// ---------- conexão direta: vídeo e som do PC da escola para cá, sem passar pelo Firebase, que fica de reserva ----------
+const modo = s => { $('modo').textContent = s.direto ? 'Conexão direta' : s.nao || !window.RTCPeerConnection ? 'Conexão reserva, sem som' : 'Conexão reserva, tentando a direta...'; $('som').hidden = !s.direto; };
+const solta1 = s => { clearTimeout(s.prazoD); clearInterval(s.ping); if (s.pc) { s.pc.onconnectionstatechange = null; s.pc.close(); } s.pc = s.dc = null; $('v').srcObject = $('a').srcObject = null; };
+function direto(s) {
+  if (S !== s || !window.RTCPeerConnection || s.nao) return; solta1(s); s.v++; s.imagem = false;
+  manda({ k: 'rtc', v: s.v }); s.prazoD = setTimeout(() => perde(s), 30000);
+}
+async function oferta(s, v, m) {
+  if (m.nao) { s.nao = true; perde(s); return; } if (s.pc) return;
+  const p = s.pc = new RTCPeerConnection({ iceServers: CFG.ice || [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }], bundlePolicy: 'max-bundle' }), vivo = () => S === s && s.pc === p;
+  p.onconnectionstatechange = () => { if (vivo() && p.connectionState === 'failed') perde(s); };
+  p.ontrack = e => {
+    if (!vivo()) return; try { e.receiver.jitterBufferTarget = 0; } catch (x) { } // o mais perto possível do momento atual
+    const t = $(e.track.kind === 'video' ? 'v' : 'a'); t.srcObject = new MediaStream([e.track]);
+    if (t.id === 'v') { t.onresize = () => { if (vivo() && t.videoWidth) { s.imagem = true; comeca(s); } }; t.play().catch(() => {}); }
+  };
+  p.ondatachannel = e => { if (!vivo()) return; const d = s.dc = e.channel; d.onopen = () => comeca(s); if (d.readyState === 'open') comeca(s); d.onmessage = x => { if (vivo()) recebe(s, JSON.parse(x.data)); }; d.onclose = () => { if (vivo()) perde(s); }; };
+  try {
+    await p.setRemoteDescription({ type: 'offer', sdp: m.sdp }); const r = await p.createAnswer();
+    await p.setLocalDescription({ type: 'answer', sdp: r.sdp.replace('useinbandfec=1', 'useinbandfec=1;stereo=1;maxaveragebitrate=96000') });
+    await new Promise(ok => { p.onicegatheringstatechange = () => { if (p.iceGatheringState === 'complete') ok(); }; p.onicecandidate = e => { if (e.candidate && e.candidate.type === 'srflx') setTimeout(ok, 300); }; if (p.iceGatheringState === 'complete') ok(); setTimeout(ok, 2500); });
+    if (vivo()) manda({ k: 'rtcr', v, sdp: p.localDescription.sdp });
+  } catch (e) { console.error(e); if (vivo()) perde(s); }
+}
+function comeca(s) {
+  if (s.direto || !s.imagem || !s.dc || s.dc.readyState !== 'open') return;
+  clearTimeout(s.prazoD); s.direto = true; s.desde = s.ouvi = Date.now(); s.dc.send('{"on":true}');
+  $('c').hidden = true; $('v').hidden = false; $('espera').hidden = true; modo(s); $('a').play().then(() => botaoSom()).catch(() => { $('a').muted = true; botaoSom(); });
+  s.ping = setInterval(() => { if (Date.now() - s.ouvi > 7000) perde(s); else try { s.dc.send('{"p":1}'); } catch (e) { perde(s); } }, 1000);
+}
+function recebe(s, m) {
+  s.ouvi = Date.now(); if (m.fim) { fim(s, m.fim); return; }
+  if ('ok' in m) s.pend = s.pend.filter(x => x.q >= m.ok); if ('m' in m) avisa(m.m);
+}
+// Caiu ou não conectou: volta para o Firebase, repete o que o PC não confirmou e tenta de novo mais tarde.
+function perde(s) {
+  if (S !== s) return; const era = s.direto; if (era && Date.now() - s.desde > 60000) s.falhas = 0; s.direto = false; solta1(s);
+  s.volta.push(...s.pend); s.pend = []; $('v').hidden = true; $('c').hidden = false; if (era) $('espera').hidden = s.n >= 0; manda({ k: 'rtcx' }); modo(s);
+  clearTimeout(s.outra); const t = [5, 30, 120, 300][s.falhas++]; if (t && !s.nao) s.outra = setTimeout(() => direto(s), t * 1000); else { s.nao = true; modo(s); }
+}
+const botaoSom = () => { $('som').textContent = $('a').muted ? 'Ligar som' : 'Desligar som'; };
+$('som').onclick = () => { const a = $('a'); a.muted = !a.muted; a.play().catch(() => {}); botaoSom(); foco(); };
 
 // ---------- comandos ----------
 function manda(e) {
@@ -169,23 +219,27 @@ function manda(e) {
 async function solta(s) {
   s.indo = true;
   try {
-    while (s.ev.length && S === s) {
-      const l = s.ev.splice(0, 60), q = s.q++, v = { i: s.i, c: await s.c.fecha('in|' + s.i + '|' + q, te.encode(JSON.stringify(l))) };
+    while ((s.volta.length || s.ev.length) && S === s) {
+      const { l, q } = s.volta.shift() || { l: s.ev.splice(0, 60), q: s.q++ };
+      if (s.direto) try { s.pend.push({ l, q }); s.dc.send(JSON.stringify({ q, l })); if (l.every(e => e.k === 'move')) await new Promise(r => setTimeout(r, 15)); continue; } catch (e) { perde(s); continue; }
+      const v = { i: s.i, c: await s.c.fecha('in|' + s.i + '|' + q, te.encode(JSON.stringify(l))) };
       // Repete o mesmo pacote: o PC só segue em ordem, então nenhum clique some.
       for (let n = 0; ; n++) try { await poe(s.base + '/a/in/m' + q, v); break; } catch (e) { if (e.negado || n > 8) { fim(s, e.negado ? e.message : 'A conexão caiu. Entre de novo.'); return; } await new Promise(r => setTimeout(r, 400 * (n + 1))); }
       if (l.every(e => e.k === 'move')) await new Promise(r => setTimeout(r, 60));
     }
   } finally { s.indo = false; }
 }
-const tela = $('c'), foco = () => $('txt').focus({ preventScroll: true });
-const lugar = e => { const r = tela.getBoundingClientRect(); return { k: 'move', x: +((e.clientX - r.left) / r.width).toFixed(4), y: +((e.clientY - r.top) / r.height).toFixed(4) }; };
+const foco = () => $('txt').focus({ preventScroll: true });
+const lugar = e => { const r = e.currentTarget.getBoundingClientRect(); return { k: 'move', x: +((e.clientX - r.left) / r.width).toFixed(4), y: +((e.clientY - r.top) / r.height).toFixed(4) }; };
 const botao = b => b === 2 ? 1 : b === 1 ? 2 : 0;
+for (const tela of [$('c'), $('v')]) {
 tela.addEventListener('pointermove', e => manda(lugar(e)));
 tela.addEventListener('pointerdown', e => { e.preventDefault(); if (e.pointerType !== 'touch') foco(); tela.setPointerCapture(e.pointerId); if (e.shiftKey) shift(); manda(lugar(e)); manda({ k: 'down', n: botao(e.button) }); });
 tela.addEventListener('pointerup', e => { manda(lugar(e)); manda({ k: 'up', n: botao(e.button) }); });
 tela.addEventListener('pointercancel', e => manda({ k: 'up', n: botao(Math.max(0, e.button)) }));
 tela.addEventListener('contextmenu', e => e.preventDefault());
 tela.addEventListener('wheel', e => { e.preventDefault(); manda({ k: 'wheel', n: Math.max(-1200, Math.min(1200, Math.round(-e.deltaY * (e.deltaMode ? 40 : 1.2)))) }); }, { passive: false });
+}
 
 // Letras vão como texto (acentos incluídos); atalhos e teclas especiais vão como teclas.
 const txt = $('txt'), limpa = () => { txt.value = ' '; txt.setSelectionRange(1, 1); };
